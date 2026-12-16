@@ -7,7 +7,7 @@ import io.openaev.api.threat_arsenal.dto.ThreatArsenalActionFullOutput;
 import io.openaev.api.threat_arsenal.dto.ThreatArsenalExpectationDetail;
 import io.openaev.api.threat_arsenal.dto.ThreatArsenalRemediationOutput;
 import io.openaev.database.model.*;
-import io.openaev.database.model.remediation.ThreatArsenalRemediation;
+import io.openaev.database.model.remediation.Remediation;
 import io.openaev.utils.injector_contract.InjectorContractContentUtils;
 import jakarta.persistence.EntityManager;
 import jakarta.validation.constraints.NotNull;
@@ -112,7 +112,7 @@ public class ThreatArsenalMapper {
   }
 
   public ThreatArsenalActionFullOutput toThreatArsenalActionFullOutput(
-      InjectorContract injectorContract, ThreatArsenalRemediation remediation) {
+      InjectorContract injectorContract, Remediation remediation) {
     return new ThreatArsenalActionFullOutput(
         injectorContract.getId(),
         injectorContract.getInjectorType(),
@@ -219,7 +219,7 @@ public class ThreatArsenalMapper {
       List<String> attackPatternIds,
       List<String> domainIds,
       List<String> tagIds,
-      ThreatArsenalRemediation remediation) {
+      Remediation remediation) {
 
     String commandExecutor = null;
     String commandContent = null;
@@ -286,7 +286,7 @@ public class ThreatArsenalMapper {
   }
 
   private static ThreatArsenalRemediationOutput toRemediationOutput(
-      ThreatArsenalRemediation remediation) {
+      Remediation remediation) {
     return remediation == null ? null : ThreatArsenalRemediationMapper.toOutput(remediation);
   }
 }
