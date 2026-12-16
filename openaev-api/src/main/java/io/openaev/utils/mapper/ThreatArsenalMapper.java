@@ -285,8 +285,7 @@ public class ThreatArsenalMapper {
         toRemediationOutput(remediation));
   }
 
-  private static ThreatArsenalRemediationOutput toRemediationOutput(
-      Remediation remediation) {
+  private static ThreatArsenalRemediationOutput toRemediationOutput(Remediation remediation) {
     return remediation == null ? null : ThreatArsenalRemediationMapper.toOutput(remediation);
   }
 }
