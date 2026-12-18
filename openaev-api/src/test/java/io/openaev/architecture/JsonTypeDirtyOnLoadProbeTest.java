@@ -77,10 +77,9 @@ import io.openaev.database.model.autonomous.AutonomousScopeTarget;
 import io.openaev.database.model.guidance.GuidanceAuthor;
 import io.openaev.database.model.guidance.GuidanceContent;
 import io.openaev.database.model.guidance.GuidanceReference;
+import io.openaev.database.model.guidance.GuidanceRule;
 import io.openaev.database.model.guidance.GuidanceStep;
-import io.openaev.database.model.guidance.MitigationContent;
 import io.openaev.database.model.guidance.MitigationDetails;
-import io.openaev.database.model.guidance.MitigationRule;
 import io.openaev.database.model.remediation.Remediation;
 import io.openaev.database.model.scenario.ScenarioRevision;
 import io.openaev.engine.api.DateHistogramWidget;
@@ -518,6 +517,7 @@ class JsonTypeDirtyOnLoadProbeTest extends IntegrationTest {
                     "apt-get install --only-upgrade openssl",
                     GuidanceStep.ChangeRisk.LOW,
                     "Patch release only")),
+            null,
             List.of("Admin rights"),
             "One reboot",
             "Uninstall the update",
@@ -545,7 +545,7 @@ class JsonTypeDirtyOnLoadProbeTest extends IntegrationTest {
     mitigation.setControlType(MitigationControlType.DETECTION);
     mitigation.setAuthor(GuidanceAuthor.HUMAN);
     mitigation.setContent(
-        new MitigationContent(
+        new GuidanceContent(
             "Detect the dump",
             List.of(
                 new GuidanceStep(
@@ -554,7 +554,7 @@ class JsonTypeDirtyOnLoadProbeTest extends IntegrationTest {
                     "index=windows EventCode=4688",
                     GuidanceStep.ChangeRisk.LOW,
                     "Read-only search")),
-            List.of(new MitigationRule("spl", "index=windows EventCode=4688")),
+            List.of(new GuidanceRule("spl", "index=windows EventCode=4688")),
             List.of("Process creation logs are collected"),
             null,
             null,

@@ -7292,6 +7292,7 @@ export interface GuidanceContent {
   guidance_prerequisites?: string[];
   guidance_references?: GuidanceReference[];
   guidance_rollback?: string;
+  guidance_rules?: GuidanceRule[];
   guidance_steps?: GuidanceStep[];
   guidance_summary?: string;
 }
@@ -7299,6 +7300,11 @@ export interface GuidanceContent {
 export interface GuidanceReference {
   reference_label?: string;
   reference_url?: string;
+}
+
+export interface GuidanceRule {
+  rule_content?: string;
+  rule_language?: string;
 }
 
 export interface GuidanceStep {
