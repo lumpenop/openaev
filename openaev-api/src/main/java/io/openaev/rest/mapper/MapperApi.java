@@ -35,6 +35,8 @@ import io.openaev.utils.CsvType;
 import io.openaev.utils.constants.Constants;
 import io.openaev.utils.pagination.SearchPaginationInput;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -145,8 +147,18 @@ public class MapperApi extends RestBehavior {
   }
 
   @Operation(description = "Export all datas from a specific target (endpoint,...)")
+  @ApiResponses(
+      value = {
+        @ApiResponse(responseCode = "200", description = "The CSV file"),
+        @ApiResponse(responseCode = "400", description = "The CSV type is not exported"),
+        @ApiResponse(
+            responseCode = "403",
+            description =
+                "Endpoints only: the asset search right is missing in a tenant of the request"
+                    + " scope")
+      })
   @PostMapping(value = "/export/csv")
-  @Transactional
+  @Transactional(readOnly = true)
   @AccessControl(actionPerformed = Action.READ, resourceType = ResourceType.MAPPER)
   @LogExecutionTime
   public void exportMappersCsv(
@@ -154,7 +166,7 @@ public class MapperApi extends RestBehavior {
       @RequestParam CsvType csvType,
       @RequestBody @Valid final SearchPaginationInput input,
       HttpServletResponse response) {
-    mapperService.exportMappersCsv(csvType, input, ctx, response);
+    mapperService.exportMappersCsv(ctx, csvType, input, userService.currentUser(), response);
   }
 
   @PostMapping("/import")

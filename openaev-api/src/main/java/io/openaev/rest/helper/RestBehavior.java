@@ -45,6 +45,7 @@ import org.springframework.core.MethodParameter;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
@@ -61,6 +62,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.reactive.function.UnsupportedMediaTypeException;
 
@@ -695,20 +697,30 @@ public class RestBehavior {
 
   @ResponseStatus(HttpStatus.FORBIDDEN)
   @ExceptionHandler(TenantScopeForbiddenException.class)
-  public ResponseEntity<ErrorMessage> handleTenantScopeForbiddenException(
-      TenantScopeForbiddenException ex) {
-    return new ResponseEntity<>(new ErrorMessage(ex.getReason()), HttpStatus.FORBIDDEN);
-  }
-
-  // Same refusal for a client that accepts plain text only (the agent install script).
-  @ExceptionHandler(
-      value = TenantScopeForbiddenException.class,
-      produces = MediaType.TEXT_PLAIN_VALUE)
-  public ResponseEntity<String> handleTenantScopeForbiddenAsPlainText(
-      TenantScopeForbiddenException ex) {
+  public ResponseEntity<?> handleTenantScopeForbiddenException(
+      TenantScopeForbiddenException ex, WebRequest request) {
+    if (acceptsJson(request)) {
+      return ResponseEntity.status(HttpStatus.FORBIDDEN)
+          .contentType(MediaType.APPLICATION_JSON)
+          .body(new ErrorMessage(ex.getReason()));
+    }
+    // The rule as plain text for a client that accepts no JSON (the agent install script, the CSV
+    // exports): the JSON body has no converter for its types.
     return ResponseEntity.status(HttpStatus.FORBIDDEN)
         .contentType(MediaType.TEXT_PLAIN)
         .body(ex.getReason());
+  }
+
+  // A refusal a service decides in its own code, answered without its reason, as the refusals of
+  // the access control aspect, and without a body for a client that accepts no JSON.
+  @ExceptionHandler(AccessForbiddenException.class)
+  public ResponseEntity<?> handleAccessForbiddenException(WebRequest request) {
+    if (acceptsJson(request)) {
+      return ResponseEntity.status(HttpStatus.FORBIDDEN)
+          .contentType(MediaType.APPLICATION_JSON)
+          .body(new ErrorMessage(HttpStatus.FORBIDDEN.getReasonPhrase()));
+    }
+    return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
   }
 
   // The code the client translates: the default 403 body drops the message of a ForbiddenException.
@@ -947,6 +959,48 @@ public class RestBehavior {
   }
 
   // -- UTILS --
+
+  // RFC 8259 defines no charset for JSON: a range with a charset names the same body.
+  private static final Set<String> PLAIN_JSON_RANGE_PARAMETERS = Set.of("q", "charset");
+
+  /**
+   * Whether the {@code Accept} fields of the request allow a JSON body. All fields are read
+   * together. Among the ranges that include the plain {@code application/json} answer, the most
+   * specific ones decide, with the highest quality among them: no header, a wildcard and a
+   * malformed header do, {@code application/json;q=0} does not. A range with another parameter,
+   * such as {@code profile}, or a suffix range, such as {@code application/*+json}, does not
+   * include that answer.
+   */
+  private static boolean acceptsJson(WebRequest request) {
+    String[] fields = request.getHeaderValues(HttpHeaders.ACCEPT);
+    try {
+      List<MediaType> accepted =
+          MediaType.parseMediaTypes(fields == null ? List.of() : Arrays.asList(fields));
+      if (accepted.isEmpty()) {
+        return true;
+      }
+      return accepted.stream()
+          .filter(RestBehavior::matchesPlainJson)
+          .min(
+              Comparator.comparingInt(RestBehavior::wildcardCount)
+                  .thenComparing(MediaType::getQualityValue, Comparator.reverseOrder()))
+          .map(type -> type.getQualityValue() > 0)
+          .orElse(false);
+    } catch (InvalidMediaTypeException e) {
+      return true;
+    }
+  }
+
+  private static boolean matchesPlainJson(MediaType range) {
+    return range.includes(MediaType.APPLICATION_JSON)
+        && range.getParameters().keySet().stream()
+            .allMatch(name -> PLAIN_JSON_RANGE_PARAMETERS.contains(name.toLowerCase(Locale.ROOT)));
+  }
+
+  // The more wildcards a range has, the less specific it is: application/json, application/*, */*.
+  private static int wildcardCount(MediaType range) {
+    return (range.isWildcardType() ? 1 : 0) + (range.isWildcardSubtype() ? 1 : 0);
+  }
 
   /** Current request method, or {@code ?} when called outside a servlet request. */
   private static String requestMethod() {
