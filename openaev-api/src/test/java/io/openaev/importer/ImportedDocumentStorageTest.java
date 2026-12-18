@@ -8,12 +8,14 @@ import static io.openaev.rest.exercise.ExerciseApi.TENANT_EXERCISE_URI;
 import static io.openaev.rest.scenario.ScenarioApi.SCENARIO_URI;
 import static io.openaev.rest.scenario.ScenarioApi.TENANT_SCENARIO_URI;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import io.openaev.IntegrationTest;
+import io.openaev.context.TxCtx;
 import io.openaev.database.model.Capability;
 import io.openaev.database.model.Document;
 import io.openaev.database.model.Scenario;
@@ -21,6 +23,7 @@ import io.openaev.database.model.Tenant;
 import io.openaev.database.repository.DocumentRepository;
 import io.openaev.importer.ScenarioArchiveTestSupport.ArchiveDocument;
 import io.openaev.service.FileService;
+import io.openaev.service.ImportService;
 import io.openaev.utils.TenantIsolationTestHelper;
 import io.openaev.utils.constants.Constants;
 import io.openaev.utils.fixtures.DocumentFixture;
@@ -28,6 +31,7 @@ import io.openaev.utils.fixtures.composers.DocumentComposer;
 import io.openaev.utils.fixtures.files.PlainTextFile;
 import io.openaev.utils.mockUser.WithMockUser;
 import io.openaev.utilstest.RowTenantScope;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -63,6 +67,7 @@ class ImportedDocumentStorageTest extends IntegrationTest {
   @Autowired private DocumentComposer documentComposer;
   @Autowired private DocumentRepository documentRepository;
   @Autowired private FileService fileService;
+  @Autowired private ImportService importService;
   @Autowired private RowTenantScope rowTenantScope;
   @Autowired private ScenarioArchiveTestSupport archives;
   @Autowired private TenantIsolationTestHelper tenantHelper;
@@ -235,6 +240,72 @@ class ImportedDocumentStorageTest extends IntegrationTest {
       assertThat(imported.scenarioNames()).containsExactly(importedScenarioName(documentName));
       assertThat(found(documentWithId(tenantB, ofTenantB.getId())).scenarioNames()).isEmpty();
     }
+  }
+
+  @Nested
+  @DisplayName("Source of the archive")
+  class ArchiveSource {
+
+    @Test
+    @WithMockUser(withCapabilities = Capability.MANAGE_ASSESSMENT, autoJoinDefaultTenant = true)
+    void given_sourceThatFailsToClose_should_storeNothing() throws Exception {
+      // Arrange
+      String content = "entry-" + UUID.randomUUID();
+      track(TENANT, contentName(content));
+      InputStream source = sourceOf(content, true);
+
+      // Act
+      Throwable failed = catchThrowable(() -> importFrom(source));
+
+      // Assert
+      assertThat(failed).isInstanceOf(IOException.class);
+      assertThat(storedObject(TENANT, contentName(content))).isEmpty();
+    }
+
+    @Test
+    @WithMockUser(withCapabilities = Capability.MANAGE_ASSESSMENT, autoJoinDefaultTenant = true)
+    void given_sourceThatCloses_should_storeTheDocument() throws Exception {
+      // Arrange
+      String content = "entry-" + UUID.randomUUID();
+      track(TENANT, contentName(content));
+      InputStream source = sourceOf(content, false);
+
+      // Act
+      Throwable failed = catchThrowable(() -> importFrom(source));
+
+      // Assert
+      assertThat(failed).isNull();
+      assertThat(storedObject(TENANT, contentName(content))).contains(content);
+    }
+  }
+
+  /** A scenario export holding one document of {@code content}, read from a closable source. */
+  private InputStream sourceOf(String content, boolean failsToClose) throws IOException {
+    byte[] archive =
+        archive(
+                "entry-" + UUID.randomUUID() + ".txt",
+                "renamed-" + UUID.randomUUID() + ".txt",
+                content)
+            .getBytes();
+    return new ByteArrayInputStream(archive) {
+      @Override
+      public void close() throws IOException {
+        if (failsToClose) {
+          throw new IOException("The source failed to close");
+        }
+      }
+    };
+  }
+
+  private void importFrom(InputStream source) throws Exception {
+    importService.handleInputStreamFileImport(
+        TxCtx.forTenant(TENANT),
+        source,
+        null,
+        null,
+        null,
+        null,
+        Constants.IMPORTED_OBJECT_NAME_SUFFIX);
   }
 
   private record StoredDocument(

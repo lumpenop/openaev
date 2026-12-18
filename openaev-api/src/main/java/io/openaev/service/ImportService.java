@@ -11,6 +11,8 @@ import io.openaev.database.model.Asset;
 import io.openaev.database.model.AssetGroup;
 import io.openaev.database.model.Exercise;
 import io.openaev.database.model.Scenario;
+import io.openaev.exception.ImportArchiveLimitException;
+import io.openaev.exception.ImportCapacityReachedException;
 import io.openaev.importer.ImportException;
 import io.openaev.importer.ImportResult;
 import io.openaev.importer.Importer;
@@ -18,7 +20,6 @@ import io.openaev.importer.V1_DataImporter;
 import io.openaev.utils.constants.Constants;
 import jakarta.annotation.Resource;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,8 +27,8 @@ import java.util.*;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
-import org.apache.commons.io.FileUtils;
-import org.apache.commons.io.IOUtils;
+import lombok.RequiredArgsConstructor;
+import net.lingala.zip4j.model.LocalFileHeader;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -35,18 +36,22 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.reactive.function.UnsupportedMediaTypeException;
 
 @Service
+@RequiredArgsConstructor
 public class ImportService {
   public static final String ZIP_PASSWORD = "infected";
 
   public static final String EXPORT_ENTRY_EXERCISE = "Exercise";
   public static final String EXPORT_ENTRY_SCENARIO = "Scenario";
   public static final String EXPORT_ENTRY_ATTACHMENT = "Attachment";
+  public static final String STAGED_ARCHIVE_PREFIX = "openaev-import-";
 
   // Field prefixes of the exports the importer reads (simulation, scenario, inject, payload).
   private static final List<String> EXPORT_FIELD_PREFIXES =
       List.of("exercise_", "scenario_", "inject_", "payload_");
 
   private final Map<Integer, Importer> dataImporters = new HashMap<>();
+  private final ImportArchiveReader archiveReader;
+  private final ArchiveImportLimiter importLimiter;
 
   @Resource protected ObjectMapper mapper;
 
@@ -94,7 +99,11 @@ public class ImportService {
   // comment: standard zip tools drop entry comments, so an export unzipped and zipped again would
   // otherwise not import. A JSON object holding an export_version is the export, a nested zip
   // holding a payload.json is a payload archive, anything else is an attachment.
-  static EntryKind inferEntryKind(String entryName, byte[] content, ObjectMapper objectMapper) {
+  static EntryKind inferEntryKind(
+      String entryName,
+      byte[] content,
+      ObjectMapper objectMapper,
+      ImportArchiveReader.Budget budget) {
     if (entryName.startsWith("__MACOSX/")) {
       return EntryKind.ATTACHMENT;
     }
@@ -108,19 +117,20 @@ public class ImportService {
       } catch (IOException e) {
         // Not a JSON export file: keep it as an attachment.
       }
-    } else if (lowerName.endsWith(".zip") && holdsPayloadJson(content)) {
+    } else if (lowerName.endsWith(".zip") && holdsPayloadJson(content, budget)) {
       return EntryKind.PAYLOAD_ARCHIVE;
     }
     return EntryKind.ATTACHMENT;
   }
 
-  private static boolean holdsPayloadJson(byte[] content) {
+  private static boolean holdsPayloadJson(byte[] content, ImportArchiveReader.Budget budget) {
     try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(content))) {
       ZipEntry nested;
       while ((nested = zip.getNextEntry()) != null) {
         if ("payload.json".equals(nested.getName())) {
           return true;
         }
+        budget.skipEntry(zip);
       }
     } catch (IOException e) {
       // Not a readable zip: an attachment.
@@ -135,8 +145,10 @@ public class ImportService {
   // under a name the exporter gives its JSON, or one no export lists. An export listed as a
   // document under another name is an attachment, and its own list names no entry. When every
   // export is listed, the lists of all exports count.
-  static Set<String> documentTargets(ZipFile zip, ObjectMapper objectMapper) throws IOException {
-    Map<String, List<String>> targetsByExport = readTargetsByExport(zip, objectMapper);
+  static Set<String> documentTargets(
+      ZipFile zip, ObjectMapper objectMapper, ImportArchiveReader.Budget budget)
+      throws IOException {
+    Map<String, List<String>> targetsByExport = readTargetsByExport(zip, objectMapper, budget);
     Set<String> listed = new HashSet<>();
     targetsByExport.values().forEach(listed::addAll);
     List<List<String>> exportedObjectTargets =
@@ -155,7 +167,8 @@ public class ImportService {
   }
 
   private static Map<String, List<String>> readTargetsByExport(
-      ZipFile zip, ObjectMapper objectMapper) throws IOException {
+      ZipFile zip, ObjectMapper objectMapper, ImportArchiveReader.Budget budget)
+      throws IOException {
     Map<String, List<String>> targetsByExport = new HashMap<>();
     Enumeration<? extends ZipEntry> entries = zip.entries();
     while (entries.hasMoreElements()) {
@@ -166,9 +179,9 @@ public class ImportService {
       }
       byte[] content;
       try (InputStream entryStream = zip.getInputStream(entry)) {
-        content = IOUtils.toByteArray(entryStream);
+        content = budget.readEntry(entryStream);
       }
-      if (inferEntryKind(entryName, content, objectMapper) == EntryKind.EXPORT) {
+      if (inferEntryKind(entryName, content, objectMapper, budget) == EntryKind.EXPORT) {
         targetsByExport.put(entryName, listedDocumentTargets(objectMapper.readTree(content)));
       }
     }
@@ -191,9 +204,18 @@ public class ImportService {
         .toList();
   }
 
+  /**
+   * Takes an archive import slot, held until the transaction ends.
+   *
+   * @throws ImportArchiveLimitException when the file is larger than the archive file size, before
+   *     a slot is taken
+   * @throws ImportCapacityReachedException at once when every archive import slot is taken
+   */
   @Transactional(rollbackFor = Exception.class)
   public ImportResult handleFileImport(
       TxCtx ctx, MultipartFile file, Exercise exercise, Scenario scenario) throws Exception {
+    archiveReader.checkArchiveSize(file.getSize());
+    importLimiter.admitImport();
     return handleInputStreamImport(
         ctx,
         file.getInputStream(),
@@ -204,6 +226,7 @@ public class ImportService {
         Constants.IMPORTED_OBJECT_NAME_SUFFIX);
   }
 
+  /** Imports an archive of the platform or the catalogue: takes no archive import slot. */
   @Transactional(rollbackFor = Exception.class)
   public ImportResult handleInputStreamFileImport(
       TxCtx ctx,
@@ -226,43 +249,43 @@ public class ImportService {
       AssetGroup assetGroup,
       String suffix)
       throws Exception {
-    File tempFile = createTempFile("openaev-import-" + now().getEpochSecond(), ".zip");
-    FileUtils.copyInputStreamToFile(is, tempFile);
-    is.close();
-
-    try (ZipFile parentZip = new ZipFile(tempFile)) { // java.util.zip.ZipFile!
+    File tempFile = createTempFile(STAGED_ARCHIVE_PREFIX + now().getEpochSecond(), ".zip");
+    try (ZipFile parentZip = archiveReader.openArchive(is, tempFile)) { // java.util.zip.ZipFile!
       List<InputStream> dataImports = new ArrayList<>();
       Map<String, ImportEntry> docReferences = new HashMap<>();
-      Set<String> documentTargets = documentTargets(parentZip, mapper);
+      // A budget of its own: the loop below reads these entries again.
+      Set<String> documentTargets = documentTargets(parentZip, mapper, archiveReader.newBudget());
+      ImportArchiveReader.Budget budget = archiveReader.newBudget();
+      // A budget of its own: the extraction reads again the nested entries the typing reads.
+      ImportArchiveReader.Budget typingBudget = archiveReader.newBudget();
       Enumeration<? extends ZipEntry> entries = parentZip.entries();
 
       while (entries.hasMoreElements()) {
         ZipEntry entry = entries.nextElement();
         boolean directImport = false;
         String entryName = entry.getName();
-        ByteArrayOutputStream encryptedAttachmentsBuffer = null;
-        ByteArrayOutputStream encryptedArgumentsAttachmentsBuffer = null;
+        byte[] encryptedAttachmentsBuffer = null;
+        byte[] encryptedArgumentsAttachmentsBuffer = null;
         if (entry.isDirectory()) {
+          try (InputStream directoryStream = parentZip.getInputStream(entry)) {
+            budget.skipEntry(directoryStream);
+          }
           continue;
         }
         // Handle direct import of payloads
         if (entryName.contains("payload.json")) {
           try (InputStream dataStream = parentZip.getInputStream(entry)) {
-            ByteArrayOutputStream jsonBuffer = new ByteArrayOutputStream();
-            IOUtils.copy(dataStream, jsonBuffer);
-            dataImports.add(new ByteArrayInputStream(jsonBuffer.toByteArray()));
+            dataImports.add(new ByteArrayInputStream(budget.readEntry(dataStream)));
             directImport = true;
           }
         } else if (entryName.contains("attachments.zip")) {
           try (InputStream dataStream = parentZip.getInputStream(entry)) {
-            encryptedAttachmentsBuffer = new ByteArrayOutputStream();
-            IOUtils.copy(dataStream, encryptedAttachmentsBuffer);
+            encryptedAttachmentsBuffer = budget.readEntry(dataStream);
             directImport = true;
           }
         } else if (entryName.contains("arguments_attachments.zip")) {
           try (InputStream dataStream = parentZip.getInputStream(entry)) {
-            encryptedArgumentsAttachmentsBuffer = new ByteArrayOutputStream();
-            IOUtils.copy(dataStream, encryptedArgumentsAttachmentsBuffer);
+            encryptedArgumentsAttachmentsBuffer = budget.readEntry(dataStream);
             directImport = true;
           }
         }
@@ -272,12 +295,12 @@ public class ImportService {
           // stays an attachment whatever it holds.
           byte[] content;
           try (InputStream entryStream = parentZip.getInputStream(entry)) {
-            content = IOUtils.toByteArray(entryStream);
+            content = budget.readEntry(entryStream);
           }
           EntryKind kind =
               documentTargets.contains(entryName)
                   ? EntryKind.ATTACHMENT
-                  : inferEntryKind(entryName, content, mapper);
+                  : inferEntryKind(entryName, content, mapper, typingBudget);
           if (kind == EntryKind.PAYLOAD_ARCHIVE) {
             try (ZipInputStream payloadZipInputStream =
                 new ZipInputStream(new ByteArrayInputStream(content))) {
@@ -285,15 +308,14 @@ public class ImportService {
               while ((payloadEntry = payloadZipInputStream.getNextEntry()) != null) {
                 String payloadEntryName = payloadEntry.getName();
                 if ("payload.json".equals(payloadEntryName)) {
-                  ByteArrayOutputStream jsonBuffer = new ByteArrayOutputStream();
-                  IOUtils.copy(payloadZipInputStream, jsonBuffer);
-                  dataImports.add(new ByteArrayInputStream(jsonBuffer.toByteArray()));
+                  dataImports.add(
+                      new ByteArrayInputStream(budget.readEntry(payloadZipInputStream)));
                 } else if ("attachments.zip".equals(payloadEntryName)) {
-                  encryptedAttachmentsBuffer = new ByteArrayOutputStream();
-                  IOUtils.copy(payloadZipInputStream, encryptedAttachmentsBuffer);
+                  encryptedAttachmentsBuffer = budget.readEntry(payloadZipInputStream);
                 } else if ("arguments_attachments.zip".equals(payloadEntryName)) {
-                  encryptedArgumentsAttachmentsBuffer = new ByteArrayOutputStream();
-                  IOUtils.copy(payloadZipInputStream, encryptedArgumentsAttachmentsBuffer);
+                  encryptedArgumentsAttachmentsBuffer = budget.readEntry(payloadZipInputStream);
+                } else {
+                  budget.skipEntry(payloadZipInputStream);
                 }
                 payloadZipInputStream.closeEntry();
               }
@@ -307,57 +329,11 @@ public class ImportService {
           }
         }
 
-        // If encrypted attachments exist, extract with zip4j
         if (encryptedAttachmentsBuffer != null) {
-          File tempEncryptedAttachmentFile = createTempFile("encrypted-attachment", ".zip");
-          try {
-            FileUtils.writeByteArrayToFile(
-                tempEncryptedAttachmentFile, encryptedAttachmentsBuffer.toByteArray());
-            try (net.lingala.zip4j.ZipFile encryptedZip =
-                new net.lingala.zip4j.ZipFile(
-                    tempEncryptedAttachmentFile, ZIP_PASSWORD.toCharArray())) {
-              encryptedZip.setRunInThread(false);
-              for (net.lingala.zip4j.model.FileHeader encHeader : encryptedZip.getFileHeaders()) {
-                try (InputStream fileInZip = encryptedZip.getInputStream(encHeader)) {
-                  String filename = encHeader.getFileName();
-                  byte[] fileBytes = IOUtils.toByteArray(fileInZip);
-                  ZipEntry fakeEntry = new ZipEntry(filename);
-                  docReferences.put(
-                      filename,
-                      new ImportEntry(
-                          fakeEntry, new ByteArrayInputStream(fileBytes), fileBytes.length));
-                }
-              }
-            }
-          } finally {
-            tempEncryptedAttachmentFile.delete();
-          }
+          readEncryptedAttachments(encryptedAttachmentsBuffer, budget, docReferences);
         }
-        // If encrypted arguments attachments exist, extract with zip4j
         if (encryptedArgumentsAttachmentsBuffer != null) {
-          File tempEncryptedAttachmentFile = createTempFile("encrypted-attachment", ".zip");
-          try {
-            FileUtils.writeByteArrayToFile(
-                tempEncryptedAttachmentFile, encryptedArgumentsAttachmentsBuffer.toByteArray());
-            try (net.lingala.zip4j.ZipFile encryptedZip =
-                new net.lingala.zip4j.ZipFile(
-                    tempEncryptedAttachmentFile, ZIP_PASSWORD.toCharArray())) {
-              encryptedZip.setRunInThread(false);
-              for (net.lingala.zip4j.model.FileHeader encHeader : encryptedZip.getFileHeaders()) {
-                try (InputStream fileInZip = encryptedZip.getInputStream(encHeader)) {
-                  String filename = encHeader.getFileName();
-                  byte[] fileBytes = IOUtils.toByteArray(fileInZip);
-                  ZipEntry fakeEntry = new ZipEntry(filename);
-                  docReferences.put(
-                      filename,
-                      new ImportEntry(
-                          fakeEntry, new ByteArrayInputStream(fileBytes), fileBytes.length));
-                }
-              }
-            }
-          } finally {
-            tempEncryptedAttachmentFile.delete();
-          }
+          readEncryptedAttachments(encryptedArgumentsAttachmentsBuffer, budget, docReferences);
         }
       }
 
@@ -379,6 +355,25 @@ public class ImportService {
       return aggregated;
     } finally {
       tempFile.delete();
+    }
+  }
+
+  // Reads the entries in turn, so each one counts against the budget before the next is parsed.
+  private static void readEncryptedAttachments(
+      byte[] archive, ImportArchiveReader.Budget budget, Map<String, ImportEntry> docReferences)
+      throws IOException {
+    try (net.lingala.zip4j.io.inputstream.ZipInputStream encryptedZip =
+        new net.lingala.zip4j.io.inputstream.ZipInputStream(
+            new ByteArrayInputStream(archive), ZIP_PASSWORD.toCharArray())) {
+      LocalFileHeader header;
+      while ((header = encryptedZip.getNextEntry()) != null) {
+        String filename = header.getFileName();
+        byte[] fileBytes = budget.readEntry(encryptedZip);
+        docReferences.put(
+            filename,
+            new ImportEntry(
+                new ZipEntry(filename), new ByteArrayInputStream(fileBytes), fileBytes.length));
+      }
     }
   }
 }
